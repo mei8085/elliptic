@@ -169,6 +169,55 @@ console.log(CAB.getX().toString(16))
 
 NOTE: `.derive()` returns a [BN][1] instance.
 
+### Curve aliases and cryptographic contexts
+
+When several applications share the same `elliptic` installation, each one may
+want to refer to the same supported curve by its own name without touching the
+library-wide curve presets. A `Context` is an instance-scoped cryptographic
+context: aliases registered on it belong to that instance only and are always
+bound to the full parameters of an existing preset curve.
+
+```javascript
+var elliptic = require('elliptic');
+
+// Each application keeps its own context (and therefore its own aliases)
+var appA = new elliptic.Context();
+var appB = new elliptic.Context();
+
+appA.registerAlias('btc', 'secp256k1');
+appB.registerAlias('btc', 'p256'); // same alias, independent binding
+
+// Create ECDSA / ECDH instances from an alias
+var ecA = appA.ec('btc');         // uses the secp256k1 parameters
+var ecB = appB.ec('btc');         // uses the p256 parameters
+
+// EdDSA works the same way
+appA.registerAlias('ed', 'ed25519');
+var eddsa = appA.eddsa('ed');
+
+var key = ecA.genKeyPair();
+var msgHash = [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 ];
+var signature = key.sign(msgHash);
+console.log(key.verify(msgHash, signature));
+```
+
+Properties of an alias:
+
+* It is just another name for a curve that is already supported; the instance
+  created from it keeps using the original curve's complete cryptographic
+  parameters.
+* Registrations fail explicitly on conflict: re-registering an alias, using a
+  built-in preset name as an alias, or pointing at an unknown curve all throw.
+* Contexts are isolated: an alias added to one context is invisible to other
+  contexts and to `elliptic.curves`, so one application can never change
+  another application's configuration or the library's preset names.
+* Plain preset curve names keep working everywhere, both through a context
+  (`appA.ec('secp256k1')`) and through the legacy string constructors
+  (`new elliptic.ec('secp256k1')`).
+
+The same resolution can also be passed to the legacy constructors:
+`new elliptic.ec('btc', appA)` and `new elliptic.eddsa('ed', appA)`.
+
 ## Supported curves
 
 Elliptic.js support following curve types:
