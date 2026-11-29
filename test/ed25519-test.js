@@ -135,4 +135,65 @@ describe('EDDSA(\'ed25519\')', function() {
         '3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29');
     });
   });
+
+  describe('canonical public key encoding', function() {
+    var p;
+    var ed;
+
+    before(function() {
+      ed = new eddsa('ed25519');
+      p = ed.curve.p;
+    });
+
+    it('rejects y >= p (non-canonical) encodings', function() {
+      // all-ones is larger than `p`, so it must not be reduced modulo `p`.
+      assert.throws(function() {
+        ed.decodePoint(
+          'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff');
+      });
+
+      // `p - 1` is the largest canonical value and is accepted.
+      var canonical = 'ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f';
+      assert(ed.decodePoint(canonical));
+    });
+
+    it('rejects encodings of the wrong length', function() {
+      var enc = ed.encodePoint(ed.g);
+      assert.throws(function() {
+        ed.decodePoint(enc.slice(0, enc.length - 1));
+      });
+      assert.throws(function() {
+        ed.decodePoint(enc.concat([ 0 ]));
+      });
+    });
+
+    it('rejects non-canonical encodings through keyFromPublic', function() {
+      // `y = 1` is the identity point and is canonically encoded as
+      // `0x01 || 0x00 * 31`. Its alias `y + p = p + 1` still fits into
+      // 32 bytes and used to decode to the very same point.
+      var canonical = new Array(32).fill(0);
+      canonical[0] = 1;
+      assert(ed.decodePoint(canonical));
+
+      var alias = p.addn(1).toArray('le', 32);
+      assert.throws(function() {
+        ed.decodePoint(alias);
+      });
+
+      assert.throws(function() {
+        ed.keyFromPublic(alias).pub();
+      });
+    });
+
+    it('keeps canonical public keys usable for verification', function() {
+      var key = ed.keyFromSecret(
+        '00000000000000000000000000000000' +
+        '00000000000000000000000000000000');
+      var msg = [ 0xde, 0xad, 0xbe, 0xef ];
+      var sig = key.sign(msg);
+
+      assert(key.verify(msg, sig));
+      assert(ed.keyFromPublic(key.pubBytes()).pub().eq(key.pub()));
+    });
+  });
 });

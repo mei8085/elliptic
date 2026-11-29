@@ -98,6 +98,74 @@ describe('ECDSA', function() {
         assert.equal(copy.getPublic('hex'), pub);
       });
 
+      it('should reject public keys with non-canonical coordinates',
+        function() {
+          var ec = ecdsa;
+          var c = ec.curve;
+          var pub = keys.getPublic();
+          var len = c.p.byteLength();
+          var x = pub.getX();
+          var y = pub.getY();
+
+          // `x + p` fits into `len` bytes for many keys; when it does not,
+          // fall back to the always-fitting alias `x = p + 1`.
+          var aliasX = x.add(c.p);
+          if (aliasX.byteLength() > len)
+            aliasX = c.p.addn(1);
+
+          assert.throws(function() {
+            ec.keyFromPublic(
+              [ 0x02 ].concat(aliasX.toArray('be', len)));
+          });
+
+          var aliasY = y.add(c.p);
+          if (aliasY.byteLength() <= len) {
+            assert.throws(function() {
+              ec.keyFromPublic([ 0x04 ].concat(
+                x.toArray('be', len), aliasY.toArray('be', len)));
+            });
+          }
+
+          // Canonical encodings keep their original value.
+          assert.equal(
+            ec.keyFromPublic(pub.encode('hex'), 'hex').getPublic('hex'),
+            pub.encode('hex'));
+        });
+
+      it('should reject off-curve public keys', function() {
+        var c = ecdsa.curve;
+        var pub = keys.getPublic();
+        var len = c.p.byteLength();
+        var offCurve = [ 0x04 ].concat(
+          pub.getX().toArray('be', len),
+          pub.getY().addn(1).toArray('be', len));
+
+        assert.throws(function() {
+          ecdsa.keyFromPublic(offCurve);
+        });
+      });
+
+      it('should reject object-form coordinates outside of the field',
+        function() {
+          var c = ecdsa.curve;
+          var pub = keys.getPublic();
+
+          // `x + p` aliases the same point once reduced modulo `p`.
+          assert.throws(function() {
+            ecdsa.keyFromPublic({
+              x: pub.getX().add(c.p),
+              y: pub.getY(),
+            });
+          });
+
+          // Canonical object-form coordinates keep working.
+          var copy = ecdsa.keyFromPublic({
+            x: pub.getX(),
+            y: pub.getY(),
+          });
+          assert(copy.getPublic().eq(pub));
+        });
+
       it('should support hex DER encoding of signatures', function() {
         var signature = ecdsa.sign(msg, keys);
         var dsign = signature.toDER('hex');

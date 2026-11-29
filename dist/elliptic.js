@@ -283,6 +283,25 @@ BasePoint.prototype.validate = function validate() {
   return this.curve.validate(this);
 };
 
+// Check that a coordinate is a canonical element of the curve's field, i.e.
+// that it is in `[0, p)`. Otherwise `toRed()` would silently reduce the value
+// modulo `p` and turn an invalid encoding into a different (but otherwise
+// valid) point. Accepts byte arrays, hex strings, numbers, and BN instances;
+// returns a fresh non-reduced BN.
+BaseCurve.prototype.assertCanonicalCoordinate =
+    function assertCanonicalCoordinate(value) {
+      if (BN.isBN(value)) {
+        value = value.clone();
+        if (value.red)
+          value = value.fromRed();
+      } else {
+        value = new BN(value, 16);
+      }
+      if (value.isNeg() || value.cmp(this.p) >= 0)
+        throw new Error('invalid point');
+      return value;
+    };
+
 BaseCurve.prototype.decodePoint = function decodePoint(bytes, enc) {
   bytes = utils.toArray(bytes, enc);
 
@@ -296,8 +315,17 @@ BaseCurve.prototype.decodePoint = function decodePoint(bytes, enc) {
     else if (bytes[0] === 0x07)
       assert(bytes[bytes.length - 1] % 2 === 1);
 
-    var res =  this.point(bytes.slice(1, 1 + len),
-      bytes.slice(1 + len, 1 + 2 * len));
+    var x = bytes.slice(1, 1 + len);
+    var y = bytes.slice(1 + len, 1 + 2 * len);
+
+    // Both coordinates must be canonical field elements, and the resulting
+    // point must actually lie on the curve.
+    this.assertCanonicalCoordinate(x);
+    this.assertCanonicalCoordinate(y);
+
+    var res = this.point(x, y);
+    if (!res.validate())
+      throw new Error('invalid point');
 
     return res;
   } else if ((bytes[0] === 0x02 || bytes[0] === 0x03) &&
@@ -447,9 +475,9 @@ EdwardsCurve.prototype.jpoint = function jpoint(x, y, z, t) {
 };
 
 EdwardsCurve.prototype.pointFromX = function pointFromX(x, odd) {
-  x = new BN(x, 16);
-  if (!x.red)
-    x = x.toRed(this.red);
+  // `assertCanonicalCoordinate` refuses non-canonical coordinates instead
+  // of reducing them modulo `p`, which would alias them onto another point.
+  x = this.assertCanonicalCoordinate(x).toRed(this.red);
 
   var x2 = x.redSqr();
   var rhs = this.c2.redSub(this.a.redMul(x2));
@@ -468,9 +496,9 @@ EdwardsCurve.prototype.pointFromX = function pointFromX(x, odd) {
 };
 
 EdwardsCurve.prototype.pointFromY = function pointFromY(y, odd) {
-  y = new BN(y, 16);
-  if (!y.red)
-    y = y.toRed(this.red);
+  // `assertCanonicalCoordinate` refuses non-canonical coordinates instead
+  // of reducing them modulo `p`, which would alias them onto another point.
+  y = this.assertCanonicalCoordinate(y).toRed(this.red);
 
   // x^2 = (y^2 - c^2) / (c^2 d y^2 - a)
   var y2 = y.redSqr();
@@ -890,7 +918,15 @@ function Point(curve, x, z) {
 inherits(Point, Base.BasePoint);
 
 MontCurve.prototype.decodePoint = function decodePoint(bytes, enc) {
-  return this.point(utils.toArray(bytes, enc), 1);
+  bytes = utils.toArray(bytes, enc);
+
+  // The x-coordinate must be encoded as a single canonical field element,
+  // otherwise reducing it modulo `p` would alias it onto another point.
+  if (bytes.length !== this.p.byteLength())
+    throw new Error('Unknown point format');
+  this.assertCanonicalCoordinate(bytes);
+
+  return this.point(bytes, 1);
 };
 
 MontCurve.prototype.point = function point(x, z) {
@@ -1211,9 +1247,9 @@ ShortCurve.prototype._endoSplit = function _endoSplit(k) {
 };
 
 ShortCurve.prototype.pointFromX = function pointFromX(x, odd) {
-  x = new BN(x, 16);
-  if (!x.red)
-    x = x.toRed(this.red);
+  // `assertCanonicalCoordinate` refuses non-canonical coordinates instead
+  // of reducing them modulo `p`, which would alias them onto another point.
+  x = this.assertCanonicalCoordinate(x).toRed(this.red);
 
   var y2 = x.redSqr().redMul(x).redIAdd(x.redMul(this.a)).redIAdd(this.b);
   var y = y2.redSqrt();
@@ -2546,7 +2582,15 @@ KeyPair.prototype._importPublic = function _importPublic(key, enc) {
                this.ec.curve.type === 'edwards') {
       assert(key.x && key.y, 'Need both x and y coordinate');
     }
-    this.pub = this.ec.curve.point(key.x, key.y);
+
+    // Refuse coordinates outside of the field, so that they are not
+    // silently reduced modulo `p` into a different point.
+    var x = this.ec.curve.assertCanonicalCoordinate(key.x);
+    var y = key.y == null ?
+      undefined :
+      this.ec.curve.assertCanonicalCoordinate(key.y);
+
+    this.pub = this.ec.curve.point(x, y);
     return;
   }
   this.pub = this.ec.curve.decodePoint(key, enc);
@@ -2854,12 +2898,14 @@ EDDSA.prototype.encodePoint = function encodePoint(point) {
 
 EDDSA.prototype.decodePoint = function decodePoint(bytes) {
   bytes = utils.parseBytes(bytes);
+  assert(bytes.length === this.encodingLength, 'invalid point length');
 
   var lastIx = bytes.length - 1;
-  var normed = bytes.slice(0, lastIx).concat(bytes[lastIx] & ~0x80);
+  var normed = bytes.slice(0, lastIx).concat(bytes[lastIx] & 0x7f);
   var xIsOdd = (bytes[lastIx] & 0x80) !== 0;
 
   var y = utils.intFromLE(normed);
+  // `pointFromY` rejects non-canonical (y >= p) coordinates as well.
   return this.curve.pointFromY(y, xIsOdd);
 };
 

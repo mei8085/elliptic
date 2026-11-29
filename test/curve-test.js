@@ -354,4 +354,103 @@ describe('Point codec', function () {
     encoded:
       '26954ccdc99ebf34f8f1dde5e6bb080685fec73640494c28f9fe0bfa8c794531',
   }));
+
+  describe('canonical encodings', function() {
+    var curve = elliptic.curves.secp256k1.curve;
+    var len = curve.p.byteLength();
+    var gx = curve.g.getX();
+    var gy = curve.g.getY();
+
+    it('should reject compressed x that is not reduced modulo p', function() {
+      // `p + 1` still fits into `len` bytes on secp256k1, so `0x02 || (p+1)`
+      // is a non-canonical encoding that used to alias `pointFromX(1)`.
+      var bad = curve.p.addn(1);
+      assert(bad.byteLength() <= len);
+
+      assert.throws(function() {
+        curve.decodePoint([ 0x02 ].concat(bad.toArray('be', len)));
+      });
+      assert.throws(function() {
+        curve.decodePoint([ 0x03 ].concat(bad.toArray('be', len)));
+      });
+
+      // The canonical encoding still resolves to the same public key.
+      var good = curve.decodePoint([ 0x02 ].concat(gx.toArray('be', len)));
+      assert(good.eq(curve.g));
+    });
+
+    it('should reject uncompressed coordinates that are not reduced mod p',
+      function() {
+        // Small curve, so that both `x + p` and `y + p` still fit into one
+        // byte and can be smuggled through the fixed-width encoding.
+        var small = new elliptic.curve.short({
+          p: '1d',
+          a: '4',
+          b: '14',
+        });
+        var point = small.point('18', '16');
+        assert(point.validate());
+
+        // `0x35 = 0x18 + 0x1d` and `0x33 = 0x16 + 0x1d` are aliases of
+        // the canonical coordinates that used to be accepted.
+        assert.throws(function() {
+          small.decodePoint('043516', 'hex');
+        });
+        assert.throws(function() {
+          small.decodePoint('041833', 'hex');
+        });
+
+        // The canonical encoding still yields the original point.
+        assert(small.decodePoint('041816', 'hex').eq(point));
+      });
+
+    it('should reject uncompressed points that are not on the curve',
+      function() {
+        assert.throws(function() {
+          curve.decodePoint([ 0x04 ].concat(
+            gx.toArray('be', len), gy.addn(1).toArray('be', len)));
+        });
+      });
+
+    it('should reject montgomery x that is not reduced modulo p', function() {
+      var mont = elliptic.curves.curve25519.curve;
+      var montLen = mont.p.byteLength();
+      var x = mont.g.getX();
+
+      assert.throws(function() {
+        mont.decodePoint(x.add(mont.p).toArray('be', montLen));
+      });
+      assert.throws(function() {
+        mont.decodePoint(x.toArray('be', montLen + 1));
+      });
+      assert(mont.decodePoint(x.toArray('be', montLen)).eq(mont.g));
+    });
+
+    it('should not modify the caller-provided byte array', function() {
+      var bytes = [ 0x02 ].concat(gx.toArray('be', len));
+      var copy = bytes.slice();
+
+      curve.decodePoint(bytes);
+      assert.deepEqual(bytes, copy);
+
+      assert.throws(function() {
+        curve.decodePoint(
+          [ 0x02 ].concat(gx.add(curve.p).toArray('be', len)));
+      });
+      assert.deepEqual(bytes, copy);
+    });
+
+    it('should preserve the public key decoded from a canonical encoding',
+      function() {
+        var ec = new elliptic.ec('secp256k1');
+        var key = ec.genKeyPair();
+        var pub = key.getPublic();
+        var decoded = curve.decodePoint(pub.encode('hex'), 'hex');
+
+        assert(decoded.eq(pub));
+        assert.deepEqual(
+          decoded.encode('hex'),
+          pub.encode('hex'));
+      });
+  });
 });
