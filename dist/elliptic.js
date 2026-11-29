@@ -2254,11 +2254,20 @@ EC.prototype.genKeyPair = function genKeyPair(options) {
 
 EC.prototype._truncateToN = function _truncateToN(msg, truncOnly, bitLength) {
   var byteLength;
+  // A BN/number is a bare integer and carries no leading-zero padding, so
+  // its natural width is its minimal byte length. An array-like or a hex
+  // string instead carries an explicit byte container whose length must be
+  // preserved (see FIPS 186-5 6.4.2).
+  var hasContainer = true;
   if (BN.isBN(msg) || typeof msg === 'number') {
+    // `new BN(...)` copies the value, so the caller's BN is never mutated
     msg = new BN(msg, 16);
     byteLength = msg.byteLength();
+    hasContainer = false;
   } else if (typeof msg === 'object') {
-    // BN assumes an array-like input and asserts length
+    // BN assumes an array-like input and asserts length.
+    // Keep the raw container length: leading zero bytes are part of the
+    // message representation and must determine the default bit length.
     byteLength = msg.length;
     msg = new BN(msg, 16);
   } else {
@@ -2271,6 +2280,18 @@ EC.prototype._truncateToN = function _truncateToN(msg, truncOnly, bitLength) {
   // Allow overriding
   if (typeof bitLength !== 'number') {
     bitLength = byteLength * 8;
+  } else {
+    // The explicit bit length has to describe a valid bit range: a finite,
+    // non-negative integer that stays within the safe integer range.
+    assert(Number.isInteger(bitLength) && bitLength >= 0 &&
+      bitLength <= Number.MAX_SAFE_INTEGER,
+    'msgBitLength must be a non-negative integer number of bits');
+    // For byte material the declared bit range must actually fit inside the
+    // supplied container. A bare BN keeps no container, so callers use the
+    // explicit bit length to state the original (possibly wider) hash size.
+    if (hasContainer)
+      assert(bitLength <= byteLength * 8,
+        'msgBitLength is larger than the message length');
   }
   var delta = bitLength - this.n.bitLength();
   if (delta > 0)
@@ -2402,12 +2423,21 @@ EC.prototype.verify = function verify(msg, signature, key, enc, options) {
   return p.eqXToP(r);
 };
 
-EC.prototype.recoverPubKey = function(msg, signature, j, enc) {
+EC.prototype.recoverPubKey = function(msg, signature, j, enc, options) {
   assert((3 & j) === j, 'The recovery param is more than two bits');
+  if (typeof enc === 'object' && enc !== null) {
+    options = enc;
+    enc = null;
+  }
+  if (!options)
+    options = {};
   signature = new Signature(signature, enc);
 
   var n = this.n;
-  var e = new BN(msg);
+  // Normalize the message exactly like `sign`/`verify` do, so equivalent
+  // inputs (a hex string, an array-like or a BN) keep the same meaning and
+  // the recovered identity is the actual signer.
+  var e = this._truncateToN(msg, false, options.msgBitLength);
   var r = signature.r;
   var s = signature.s;
 
@@ -2432,7 +2462,7 @@ EC.prototype.recoverPubKey = function(msg, signature, j, enc) {
   return this.g.mulAdd(s1, r, s2);
 };
 
-EC.prototype.getKeyRecoveryParam = function(e, signature, Q, enc) {
+EC.prototype.getKeyRecoveryParam = function(e, signature, Q, enc, options) {
   signature = new Signature(signature, enc);
   if (signature.recoveryParam !== null)
     return signature.recoveryParam;
@@ -2440,7 +2470,7 @@ EC.prototype.getKeyRecoveryParam = function(e, signature, Q, enc) {
   for (var i = 0; i < 4; i++) {
     var Qprime;
     try {
-      Qprime = this.recoverPubKey(e, signature, i);
+      Qprime = this.recoverPubKey(e, signature, i, null, options);
     } catch (e) {
       continue;
     }

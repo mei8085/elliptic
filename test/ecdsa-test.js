@@ -533,6 +533,102 @@ describe('ECDSA', function() {
     assert(pubKey.verify(msg, sig, { msgBitLength: 32 * 8 }) === true);
   });
 
+  describe('message digest conversion', function() {
+    // A 32-byte hash-like message carrying four leading zero bytes, expressed
+    // in every form accepted by the ECDSA entry points.
+    var hexMsg =
+      '00000000690ed426ccf17803ebe2bd0884bcd58a1bb5e7477ead3645f356e7a9';
+    var arrMsg = [];
+    for (var i = 0; i < hexMsg.length; i += 2)
+      arrMsg.push(parseInt(hexMsg.substr(i, 2), 16));
+    var bnMsg = new BN(hexMsg, 16);
+
+    it('treats hex string and array-like as the same message', function() {
+      var ec = new elliptic.ec('secp256k1');
+      assert(ec._truncateToN(hexMsg).eq(ec._truncateToN(arrMsg)));
+    });
+
+    it('keeps equivalent forms consistent across sign, verify and recover',
+      function() {
+        var ec = new elliptic.ec('secp256k1');
+        var key = ec.genKeyPair();
+
+        var hexSig = ec.sign(hexMsg, key);
+        var arrSig = ec.sign(arrMsg, key);
+        assert.equal(hexSig.r.toString(16), arrSig.r.toString(16));
+        assert.equal(hexSig.s.toString(16), arrSig.s.toString(16));
+
+        assert(ec.verify(hexMsg, arrSig, key));
+        assert(ec.verify(arrMsg, hexSig, key));
+
+        [ hexSig, arrSig ].forEach(function(sig) {
+          assert(ec.recoverPubKey(hexMsg, sig, sig.recoveryParam)
+            .eq(key.getPublic()));
+          assert(ec.recoverPubKey(arrMsg, sig, sig.recoveryParam)
+            .eq(key.getPublic()));
+        });
+      });
+
+    it('recovers the signer when the message is a hex string', function() {
+      var ec = new elliptic.ec('secp256k1');
+      var key = ec.genKeyPair();
+      var sig = ec.sign('deadbeef', key);
+      var param = ec.getKeyRecoveryParam('deadbeef', sig, key.getPublic());
+      assert(ec.recoverPubKey('deadbeef', sig, param)
+        .eq(key.getPublic()));
+    });
+
+    it('makes msgBitLength form-independent', function() {
+      var ec = new elliptic.ec('p192');
+      var fromBn = ec._truncateToN(bnMsg, false, 256);
+      var fromHex = ec._truncateToN(hexMsg, false, 256);
+      var fromArr = ec._truncateToN(arrMsg, false, 256);
+      assert(fromBn.eq(fromHex));
+      assert(fromHex.eq(fromArr));
+
+      var key = ec.genKeyPair();
+      var sig = ec.sign(bnMsg, key, { msgBitLength: 256 });
+      assert(ec.verify(hexMsg, sig, key));
+      assert(ec.verify(bnMsg, sig, key, undefined, { msgBitLength: 256 }));
+      assert(ec.recoverPubKey(bnMsg, sig, sig.recoveryParam, null,
+        { msgBitLength: 256 }).eq(key.getPublic()));
+    });
+
+    it('rejects an illegal explicit msgBitLength', function() {
+      var ec = new elliptic.ec('secp256k1');
+      [ -1, 1.5, NaN, Infinity, Math.pow(2, 53) + 1 ].forEach(function(bl) {
+        assert.throws(function() {
+          ec._truncateToN(new BN(255), false, bl);
+        });
+      });
+      // The declared bit range must fit inside the supplied byte container.
+      assert.throws(function() {
+        ec._truncateToN([ 255 ], false, 16);
+      });
+      assert.throws(function() {
+        ec.verify([ 255 ], { r: 1, s: 1 },
+          ec.genKeyPair(), undefined, { msgBitLength: 16 });
+      });
+    });
+
+    it('does not mutate the caller BN or byte material', function() {
+      var ec = new elliptic.ec('secp256k1');
+      var key = ec.genKeyPair();
+
+      var bn = new BN('00ff0c', 16);
+      var bnBefore = bn.toString(16);
+      ec.sign(bn, key);
+      ec._truncateToN(bn);
+      assert.equal(bn.toString(16), bnBefore);
+
+      var arr = [ 0, 255, 12 ];
+      var arrBefore = arr.join(',');
+      ec.sign(arr, key);
+      ec._truncateToN(arr);
+      assert.equal(arr.join(','), arrBefore);
+    });
+  });
+
   describe('Signature', function () {
     it('recoveryParam is 0', function () {
       var sig = new Signature({ r: '00', s: '00', recoveryParam: 0 });
