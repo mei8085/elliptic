@@ -79,6 +79,27 @@ describe('ECDSA', function() {
         assert(ecdsa.verify(msg, sign, keys), 'custom-k verify');
       });
 
+      it('should sign with custom nonce consistently', function() {
+        var priv = keys.getPrivate();
+        var k = new BN(1358);
+        var e = ecdsa._truncateToN(msg, false);
+        var kp = keys.ec.g.mul(k);
+        var r = kp.getX().umod(keys.ec.n);
+        var s = k.invm(keys.ec.n).mul(r.mul(priv).iadd(e)).umod(keys.ec.n);
+
+        var sign = keys.sign(msg, {
+          k: function() {
+            return new BN(1358);
+          },
+        });
+
+        assert(sign.r.eq(r), 'r matches the supplied nonce');
+        assert(sign.s.eq(s), 's matches the supplied nonce');
+        assert(ecdsa.verify(msg, sign, keys), 'custom-k verify');
+        assert(ecdsa.recoverPubKey(msg, sign, sign.recoveryParam)
+          .eq(keys.getPublic()), 'custom-k recovery');
+      });
+
       it('should have another signature with pers', function () {
         var sign1 = keys.sign(msg);
         var sign2 = keys.sign(msg, { pers: '1234', persEnc: 'hex' });
@@ -542,6 +563,240 @@ describe('ECDSA', function() {
     it('recoveryParam is 1', function () {
       var sig = new Signature({ r: '00', s: '00', recoveryParam: 1 });
       assert.equal(sig.recoveryParam, 1);
+    });
+  });
+
+  describe('custom nonce candidate', function () {
+    var ec;
+    var key;
+
+    beforeEach(function() {
+      ec = new elliptic.ec('secp256k1');
+      key = ec.keyFromPrivate(
+        'c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721',
+        'hex');
+    });
+
+    function signer(candidate) {
+      return { k: function(iter) {
+        assert.equal(iter, 0, 'custom nonce is offered exactly once');
+        return candidate;
+      } };
+    }
+
+    var invalidCandidates = [
+      [ 'zero', function() {
+        return new BN(0);
+      } ],
+      [ 'the group order n', function() {
+        return ec.n.clone();
+      } ],
+      [ 'n + 1', function() {
+        return ec.n.addn(1);
+      } ],
+      [ 'a negative scalar', function() {
+        return new BN(-1);
+      } ],
+      [ 'null', function() {
+        return null;
+      } ],
+      [ 'undefined', function() {
+        return undefined;
+      } ],
+      [ 'a non-hex string', function() {
+        return 'not-a-number';
+      } ],
+      [ 'a fractional number', function() {
+        return 1.5;
+      } ],
+      [ 'an out-of-range byte array', function() {
+        return [ 0x100 ];
+      } ],
+      [ 'an empty array', function() {
+        return [];
+      } ],
+    ];
+
+    invalidCandidates.forEach(function(c) {
+      it('rejects ' + c[0], function() {
+        var candidate = c[1]();
+        var known = BN.isBN(candidate) || Array.isArray(candidate);
+        var before = known ? JSON.stringify(candidate.toArray ?
+          candidate.toArray() : candidate) : candidate;
+
+        assert.throws(function() {
+          ec.sign('deadbeef', key, signer(candidate));
+        }, /Invalid nonce candidate/);
+
+        if (known) {
+          var after = JSON.stringify(candidate.toArray ?
+            candidate.toArray() : candidate);
+          assert.equal(after, before, 'candidate is not mutated');
+        }
+      });
+    });
+
+    it('accepts 1 and n - 1', function() {
+      [ new BN(1), ec.n.subn(1) ].forEach(function(candidate) {
+        var before = candidate.toString(16);
+        var sig = ec.sign('deadbeef', key, signer(candidate.clone()));
+        assert(ec.verify('deadbeef', sig, key));
+        assert(ec.recoverPubKey('deadbeef', sig, sig.recoveryParam)
+          .eq(key.getPublic()));
+        assert.equal(candidate.toString(16), before, 'candidate untouched');
+      });
+    });
+
+    it('rejects options.k that is not a function', function() {
+      assert.throws(function() {
+        ec.sign('deadbeef', key, { k: new BN(1358) });
+      }, /options.k must be a function/);
+    });
+
+    it('rejects a reduction-context candidate', function() {
+      var candidate = new BN(1358).toRed(ec.curve.red);
+      assert.throws(function() {
+        ec.sign('deadbeef', key, signer(candidate));
+      }, /Invalid nonce candidate/);
+    });
+
+    it('honours the caller-provided candidate', function() {
+      var k = new BN('123456789abcdef', 16);
+      var sig = ec.sign('deadbeef', key, signer(k.clone()));
+      var expected = ec.g.mul(k).getX().umod(ec.n);
+      assert(sig.r.eq(expected));
+      assert(k.eq(new BN('123456789abcdef', 16)), 'candidate untouched');
+    });
+
+    it('keeps recovery info pointing at the original key with low-S', function() {
+      for (var i = 1; i < 20; i++) {
+        var sig = ec.sign('deadbeef', key, { canonical: true });
+        assert(sig.s.cmp(ec.nh) <= 0, 's is low');
+        var rec = ec.recoverPubKey('deadbeef', sig, sig.recoveryParam);
+        assert(rec.eq(key.getPublic()), 'recovery points at signer');
+      }
+    });
+
+    it('does not mutate the message or nonce objects', function() {
+      var msg = new BN('deadbeefcafebabe', 16);
+      var k = new BN('123456789abcdef', 16);
+      var msgHex = msg.toString(16);
+      var kHex = k.toString(16);
+
+      var sig = ec.sign(msg, key, signer(k));
+
+      assert.equal(msg.toString(16), msgHex, 'message is untouched');
+      assert.equal(k.toString(16), kHex, 'nonce is untouched');
+      assert(ec.verify(msg, sig, key));
+    });
+
+    it('rejects a candidate whose s would be zero', function() {
+      // Pick k so that s = k^-1 * (r * d + e) == 0 (mod n): choose e and r
+      // such that r * d + e == 0. r depends on k, so solve for e afterwards.
+      var k = new BN('123456789abcdef', 16);
+      var r = ec.g.mul(k).getX().umod(ec.n);
+      var d = key.getPrivate();
+      var e = ec.n.sub(r.mul(d).umod(ec.n));
+
+      // Sign a message whose truncated digest equals e.
+      var msg = e.clone();
+      assert(ec._truncateToN(msg, false).eq(e));
+
+      assert.throws(function() {
+        ec.sign(msg, key, signer(k));
+      }, /Invalid nonce candidate: s is zero/);
+    });
+
+    it('fails without delivering a partial signature', function() {
+      var seen = [];
+      assert.throws(function() {
+        ec.sign('deadbeef', key, { k: function(iter) {
+          seen.push(iter);
+          // First offer is unusable, the code must not silently fall back.
+          return new BN(0);
+        } });
+      }, /Invalid nonce candidate/);
+      assert.deepEqual(seen, [ 0 ], 'no retry with another candidate');
+    });
+  });
+
+  describe('nonce truncation', function() {
+    it('truncates a generated nonce by its full byte length', function() {
+      var HmacDRBG = require('hmac-drbg');
+      var ec = new elliptic.ec('p521');
+      var key = ec.keyFromPrivate(
+        'c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721',
+        'hex');
+      var msg = 'deadbeef';
+      var e = ec._truncateToN(msg, false);
+      var bytes = ec.n.byteLength();
+      var bkey = key.getPrivate().toArray('be', bytes);
+      var nonce = e.toArray('be', bytes);
+
+      // Find a `pers` value whose first generated nonce has a leading zero
+      // byte. p521's order is 521 bits but the DRBG emits 66 bytes (528
+      // bits), so a leading 0x00 must not suppress the 7-bit bits2int shift.
+      var expectedK = null;
+      var pers = null;
+      for (var i = 0; i < 10000 && expectedK === null; i++) {
+        var drbg = new HmacDRBG({
+          hash: ec.hash,
+          entropy: bkey,
+          nonce: nonce,
+          pers: String(i),
+          persEnc: 'utf8',
+        });
+        var kBytes = drbg.generate(bytes);
+        var k = ec._truncateToN(kBytes, true, kBytes.length * 8);
+        if (kBytes[0] === 0 &&
+            k.cmpn(1) > 0 && k.cmp(ec.n.subn(1)) < 0) {
+          pers = String(i);
+          expectedK = k;
+        }
+      }
+      assert(expectedK, 'found a generated nonce with a leading zero byte');
+
+      var expectedR = ec.g.mul(expectedK).getX().umod(ec.n);
+      var sig = key.sign(msg, { pers: pers });
+      assert(sig.r.eq(expectedR), 'nonce is truncated by full byte length');
+      assert(key.verify(msg, sig));
+      assert(ec.recoverPubKey(msg, sig, sig.recoveryParam)
+        .eq(key.getPublic()));
+    });
+  });
+
+  describe('public key recovery', function() {
+    [
+      [ 'a hex string', 'deadbeef' ],
+      [ 'a byte array', [ 0xde, 0xad, 0xbe, 0xef ] ],
+      [ 'a BN', 'deadbeef' ],
+    ].forEach(function(c) {
+      it('recovers the signer from ' + c[0], function() {
+        var ec = new elliptic.ec('secp256k1');
+        var key = ec.genKeyPair();
+        var msg = c[0] === 'a BN' ? new BN(c[1], 16) : c[1];
+
+        var signature = key.sign(msg);
+        var recid = ec.getKeyRecoveryParam(msg, {
+          r: signature.r,
+          s: signature.s,
+        }, key.getPublic());
+        var recovered = ec.recoverPubKey(msg, signature, recid);
+        assert(recovered.eq(key.getPublic()), 'recovered key matches');
+      });
+    });
+
+    it('recovers the signer for digests longer than the curve', function() {
+      var ec = new elliptic.ec('secp256k1');
+      var key = ec.genKeyPair();
+      var msg = 'ab'.repeat(48); // 48-byte digest on a 256-bit curve
+
+      [ false, true ].forEach(function(canonical) {
+        var signature = key.sign(msg, { canonical: canonical });
+        var recovered =
+          ec.recoverPubKey(msg, signature, signature.recoveryParam);
+        assert(recovered.eq(key.getPublic()), 'recovered key matches');
+      });
     });
   });
 });
